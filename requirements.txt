@@ -1,0 +1,22 @@
+flask
+psutil
+scikit-learn
+pyyaml
+gunicorn
+
+Steps to install ai-ids
+
+Step1:Extract all file from the zip file given.(Tip. keep your project in 'D:/' reccomanded)
+Step2:Install python from 'python.org'.(if not installed)
+step3:Ensure above libraries were downloaded at the same folder
+Step4:Now create python virtual environment 'python -m venv venv'to run in virtual environment
+step5:Activate your envirenment e.g. & 'D:\ai-ids\backend\venv\Scripts\Activate.ps1' 
+    (Note: Do not copy the same command  your path may different if yoour path is 'D:\ai-ids\backend' 
+    like this you can copy as it is.)
+step6:Run your backend 'D:/ai-ids/backend' you should be in your backend folder
+step7:Run this command: 'python app.py' your backend server is starting.(flask)
+step8:Open another terminal or powershell window to run frontend
+step9:you should be 'D:/ai-ids/frontend' 
+step10:run this command 'npm start' your react is getting started on port no 3000.
+
+You can see check the browser ai-ids user interface. // & D:/ai-ids/backend/venv/Scripts/Activate.ps1
