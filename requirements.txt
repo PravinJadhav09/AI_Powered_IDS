@@ -20,3 +20,5 @@ step9:you should be 'D:/ai-ids/frontend'
 step10:run this command 'npm start' your react is getting started on port no 3000.
 
 You can see check the browser ai-ids user interface. // & D:/ai-ids/backend/venv/Scripts/Activate.ps1
+
+.\venv\Scripts\Activate.ps1

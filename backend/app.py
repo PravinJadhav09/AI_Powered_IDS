@@ -1,237 +1,511 @@
-from flask import Flask, jsonify
+from flask import Flask, jsonify, request
 from flask_cors import CORS
 import psutil
-import numpy as np
-import joblib
 import time
-import os
-import threading
-from sklearn.ensemble import IsolationForest
-from sklearn.preprocessing import StandardScaler
-from scapy.all import sniff, IP, TCP
+
+from services.packet_service import (
+    start_background_sniffer,
+    get_flows
+)
+
+from services.monitoring_service import (
+    start_monitoring,
+    stop_monitoring,
+    get_monitoring_status,
+    get_latest_results,
+    get_active_threats
+)
+
+from services.threat_service import (
+    threat_service
+)
+
+
+# ============================================================
+# APPLICATION
+# ============================================================
 
 app = Flask(__name__)
+
 CORS(app)
 
-MODEL_FILE = "ids_model.pkl"
-SCALER_FILE = "scaler.pkl"
 
-# -----------------------
-# Load / create model
-# -----------------------
+# ============================================================
+# CONFIGURATION
+# ============================================================
 
-if os.path.exists(MODEL_FILE) and os.path.exists(SCALER_FILE):
-    model = joblib.load(MODEL_FILE)
-    scaler = joblib.load(SCALER_FILE)
-else:
-    model = IsolationForest(contamination=0.02, random_state=42)
-    scaler = StandardScaler()
+HOST = "0.0.0.0"
 
-training_data = []
-MAX_TRAINING = 100
+PORT = 5000
 
-# -----------------------
-# Network monitoring
-# -----------------------
 
-ip_ports = {}
-network_alerts = []
-blocked_ips = set()
+# ============================================================
+# SYSTEM METRICS
+# ============================================================
 
-# -----------------------
-# Threat logging
-# -----------------------
+last_network_bytes = None
 
-def log_threat(alert):
-    with open("threat_log.txt", "a") as f:
-        f.write(str(alert) + "\n")
+last_network_time = None
 
-# -----------------------
-# Auto block IP (logical)
-# -----------------------
-
-def block_ip(ip):
-    blocked_ips.add(ip)
-    print("Blocked attacker IP:", ip)
-
-# -----------------------
-# Packet analysis
-# -----------------------
-
-def packet_callback(packet):
-    if not packet.haslayer(IP):
-        return
-
-    src_ip = packet[IP].src
-
-    if src_ip in blocked_ips:
-        return
-
-    if packet.haslayer(TCP):
-        port = packet[TCP].dport
-
-        if src_ip not in ip_ports:
-            ip_ports[src_ip] = set()
-
-        ip_ports[src_ip].add(port)
-
-        # Port scan detection per IP
-        if len(ip_ports[src_ip]) > 20:
-            alert = {
-                "type": "Port Scan",
-                "ip": src_ip,
-                "message": "Multiple ports targeted"
-            }
-
-            if alert not in network_alerts:
-                network_alerts.append(alert)
-                log_threat(alert)
-                block_ip(src_ip)
-
-        # Prevent memory growth
-        if len(ip_ports[src_ip]) > 50:
-            ip_ports[src_ip].clear()
-
-# -----------------------
-# Start packet sniffer
-# -----------------------
-
-def start_sniffer():
-    sniff(prn=packet_callback, store=False)
-
-sniffer_thread = threading.Thread(target=start_sniffer)
-sniffer_thread.daemon = True
-sniffer_thread.start()
-
-# -----------------------
-# System metrics
-# -----------------------
 
 def get_system_metrics():
-    cpu = psutil.cpu_percent(interval=1)
+    """
+    Return current system resource metrics.
+    """
+
+    global last_network_bytes
+    global last_network_time
+
+    cpu = psutil.cpu_percent(interval=0.2)
+
     memory = psutil.virtual_memory().percent
 
-    net1 = psutil.net_io_counters().bytes_sent + psutil.net_io_counters().bytes_recv
-    time.sleep(1)
-    net2 = psutil.net_io_counters().bytes_sent + psutil.net_io_counters().bytes_recv
+    counters = psutil.net_io_counters()
 
-    network = (net2 - net1) / 1024  # KB/s
+    current_bytes = (
+        counters.bytes_sent
+        + counters.bytes_recv
+    )
 
-    if network < 1:
-        network = 1
+    current_time = time.time()
 
-    return cpu, memory, network
+    network_kbps = 0.0
 
-# -----------------------
-# Retrain model
-# -----------------------
+    if (
+        last_network_bytes is not None
+        and last_network_time is not None
+    ):
 
-def retrain_model():
-    global model, scaler
+        elapsed = (
+            current_time
+            - last_network_time
+        )
 
-    if len(training_data) >= MAX_TRAINING:
-        X = np.array(training_data)
+        if elapsed > 0:
 
-        scaler = StandardScaler()
-        X_scaled = scaler.fit_transform(X)
+            network_kbps = (
+                (current_bytes - last_network_bytes)
+                / elapsed
+                / 1024
+            )
 
-        model = IsolationForest(contamination=0.02, random_state=42)
-        model.fit(X_scaled)
+    last_network_bytes = current_bytes
+    last_network_time = current_time
 
-        joblib.dump(model, MODEL_FILE)
-        joblib.dump(scaler, SCALER_FILE)
-
-# -----------------------
-# ML detection
-# -----------------------
-
-def detect_intrusion(cpu, memory, network):
-
-    # 🔵 TRAINING PHASE WITH PROGRESS
-    if len(training_data) < MAX_TRAINING:
-        training_data.append([cpu, memory, network])
-
-        progress = int((len(training_data) / MAX_TRAINING) * 100)
-
-        # Dynamic messages for UI toast
-        if progress < 30:
-            msg = "Initializing environment..."
-        elif progress < 60:
-            msg = "Building baseline behavior..."
-        elif progress < 90:
-            msg = "Training AI model..."
-        else:
-            msg = "Finalizing detection engine..."
-
-        return {
-            "status": "training",
-            "message": msg,
-            "progress": progress,
-            "suggested_actions": []
-        }
-
-    # 🔴 Rule-based critical detection
-    if cpu > 95 or memory > 95:
-        return {
-            "status": "critical",
-            "message": "High resource usage detected",
-            "suggested_actions": ["check_running_processes"]
-        }
-
-    # 🧠 ML Prediction
-    try:
-        features = scaler.transform([[cpu, memory, network]])
-        prediction = model.predict(features)[0]
-    except:
-        prediction = 1
-
-    if prediction == -1:
-        return {
-            "status": "warning",
-            "message": "Slight anomaly detected",
-            "suggested_actions": ["monitor_system"]
-        }
-
-    else:
-        training_data.append([cpu, memory, network])
-        retrain_model()
-
-        return {
-            "status": "safe",
-            "message": "System operating normally",
-            "suggested_actions": []
-        }
-
-# -----------------------
-# API
-# -----------------------
-
-@app.route("/api/metrics")
-def metrics():
-    cpu, memory, network = get_system_metrics()
-
-    result = detect_intrusion(cpu, memory, network)
-
-    result["metrics"] = {
-        "cpu": cpu,
-        "memory": memory,
-        "network": round(network, 2)
+    return {
+        "cpu": round(cpu, 2),
+        "memory": round(memory, 2),
+        "network": round(network_kbps, 2)
     }
 
-    result["suspicious_processes"] = []
 
-    return jsonify(result)
+# ============================================================
+# HEALTH / STATUS
+# ============================================================
 
-@app.route("/api/network_alerts")
-def alerts():
+@app.route("/api/status", methods=["GET"])
+def api_status():
+    """
+    Return overall IDS service status.
+    """
+
+    monitoring = get_monitoring_status()
+
     return jsonify({
-        "alerts": network_alerts
+        "status": "online",
+
+        "service": "AI-Powered Intrusion Detection System",
+
+        "monitoring": monitoring,
+
+        "timestamp": time.time()
     })
 
-# -----------------------
-# Run backend
-# -----------------------
+
+# ============================================================
+# SYSTEM + IDS METRICS
+# ============================================================
+
+@app.route("/api/metrics", methods=["GET"])
+def api_metrics():
+    """
+    Return system metrics and IDS monitoring information.
+    """
+
+    system = get_system_metrics()
+
+    monitoring = get_monitoring_status()
+
+    flows = get_flows()
+
+    threats = get_active_threats()
+
+    return jsonify({
+
+        "status": "online",
+
+        "metrics": system,
+
+        "network": {
+            "active_flows": len(flows),
+            "tracked_flows": monitoring[
+                "tracked_flows"
+            ],
+            "active_threats": len(threats)
+        },
+
+        "monitoring": monitoring,
+
+        "timestamp": time.time()
+
+    })
+
+
+# ============================================================
+# ACTIVE FLOWS
+# ============================================================
+
+@app.route("/api/flows", methods=["GET"])
+def api_flows():
+
+    flows = get_flows()
+
+    # Get the latest analyzed results
+    detection_results = get_latest_results()
+
+    # Create lookup based on source, destination, and protocol
+    detection_lookup = {}
+
+    for result in detection_results:
+
+        source = result.get("source", "")
+        destination = result.get("destination", "")
+        protocol = result.get("protocol", "")
+
+        lookup_key = (
+            source,
+            destination,
+            protocol
+        )
+
+        detection_lookup[lookup_key] = result
+
+    enriched_flows = []
+
+    for flow in flows:
+
+        source = (
+            f"{flow.get('src_ip')}:{flow.get('src_port')}"
+        )
+
+        destination = (
+            f"{flow.get('dst_ip')}:{flow.get('dst_port')}"
+        )
+
+        protocol = flow.get("protocol", "")
+
+        lookup_key = (
+            source,
+            destination,
+            protocol
+        )
+
+        detection = detection_lookup.get(
+            lookup_key,
+            {}
+        )
+
+        enriched_flow = {
+            **flow,
+
+            # Detection information
+            "ml_prediction": detection.get(
+                "ml_prediction",
+                "Not Analyzed"
+            ),
+
+            "ml_confidence": detection.get(
+                "ml_confidence",
+                None
+            ),
+
+            "rule_alerts": detection.get(
+                "rule_alerts",
+                []
+            ),
+
+            "risk_score": detection.get(
+                "risk_score",
+                0
+            ),
+
+            "severity": detection.get(
+                "severity",
+                "LOW"
+            ),
+
+            "status": detection.get(
+                "status",
+                "safe"
+            ),
+
+            # Additional calculated metrics
+            "packet_rate": detection.get(
+                "packet_rate",
+                0
+            ),
+
+            "byte_rate": detection.get(
+                "byte_rate",
+                0
+            ),
+
+            "syn_rate": detection.get(
+                "syn_rate",
+                0
+            )
+        }
+
+        enriched_flows.append(
+            enriched_flow
+        )
+
+    return jsonify({
+        "count": len(enriched_flows),
+        "flows": enriched_flows,
+        "timestamp": time.time()
+    })
+
+
+# ============================================================
+# LATEST DETECTION RESULTS
+# ============================================================
+
+@app.route("/api/detections", methods=["GET"])
+def api_detections():
+    """
+    Return the latest analysis result for each tracked flow.
+    """
+
+    results = get_latest_results()
+
+    return jsonify({
+
+        "count": len(results),
+
+        "detections": results,
+
+        "timestamp": time.time()
+
+    })
+
+
+# ============================================================
+# ACTIVE THREATS
+# ============================================================
+
+@app.route("/api/threats", methods=["GET"])
+def api_threats():
+    """
+    Return currently detected medium/high/critical threats.
+    """
+
+    threats = get_active_threats()
+
+    return jsonify({
+
+        "count": len(threats),
+
+        "threats": threats,
+
+        "timestamp": time.time()
+
+    })
+
+
+# ============================================================
+# THREAT HISTORY
+# ============================================================
+
+@app.route("/api/network_alerts", methods=["GET"])
+def api_network_alerts():
+    """
+    Backward-compatible endpoint for the dashboard.
+
+    Returns stored security alerts.
+    """
+
+    alerts = threat_service.get_alerts()
+
+    return jsonify({
+
+        "count": len(alerts),
+
+        "alerts": alerts,
+
+        "timestamp": time.time()
+
+    })
+
+
+@app.route("/api/alerts", methods=["GET"])
+def api_alerts():
+    """
+    Return recent security alerts.
+    """
+
+    limit = request.args.get(
+        "limit",
+        default=100,
+        type=int
+    )
+
+    limit = max(
+        1,
+        min(limit, 500)
+    )
+
+    alerts = threat_service.get_alerts(
+        limit
+    )
+
+    return jsonify({
+
+        "count": len(alerts),
+
+        "alerts": alerts,
+
+        "timestamp": time.time()
+
+    })
+
+
+# ============================================================
+# START MONITORING
+# ============================================================
+
+@app.route("/api/monitoring/start", methods=["POST"])
+def api_start_monitoring():
+
+    start_monitoring()
+
+    return jsonify({
+
+        "status": "started",
+
+        "monitoring": get_monitoring_status(),
+
+        "timestamp": time.time()
+
+    })
+
+
+# ============================================================
+# STOP MONITORING
+# ============================================================
+
+@app.route("/api/monitoring/stop", methods=["POST"])
+def api_stop_monitoring():
+
+    stop_monitoring()
+
+    return jsonify({
+
+        "status": "stopped",
+
+        "monitoring": get_monitoring_status(),
+
+        "timestamp": time.time()
+
+    })
+
+
+# ============================================================
+# CLEAR ALERT HISTORY
+# ============================================================
+
+@app.route("/api/alerts/clear", methods=["POST"])
+def api_clear_alerts():
+
+    threat_service.clear_alerts()
+
+    return jsonify({
+
+        "status": "cleared",
+
+        "timestamp": time.time()
+
+    })
+
+
+# ============================================================
+# ERROR HANDLERS
+# ============================================================
+
+@app.errorhandler(404)
+def not_found(error):
+
+    return jsonify({
+
+        "error": "Endpoint not found",
+
+        "status": 404
+
+    }), 404
+
+
+@app.errorhandler(500)
+def internal_error(error):
+
+    return jsonify({
+
+        "error": "Internal server error",
+
+        "status": 500
+
+    }), 500
+
+
+# ============================================================
+# START APPLICATION
+# ============================================================
+
+def initialize_ids():
+
+    print("=" * 70)
+    print("AI-IDS BACKEND INITIALIZATION")
+    print("=" * 70)
+
+    print("📡 Starting packet capture...")
+
+    start_background_sniffer()
+
+    print("🔍 Starting live monitoring...")
+
+    start_monitoring()
+
+    print("=" * 70)
+    print("🚀 AI-IDS Backend Ready")
+    print("=" * 70)
+
+    print(
+        f"🌐 API: http://127.0.0.1:{PORT}"
+    )
+
+    print(
+        "📊 Monitoring: ACTIVE"
+    )
+
+    print("=" * 70)
+
 
 if __name__ == "__main__":
-    print("🚀 AI IDS with Training Progress Started")
-    app.run(host="0.0.0.0", port=5000, debug=True)
+
+    initialize_ids()
+
+    app.run(
+        host=HOST,
+        port=PORT,
+        debug=False,
+        use_reloader=False
+    )
